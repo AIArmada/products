@@ -2,15 +2,14 @@
 
 declare(strict_types=1);
 
-namespace AIArmada\Products\Support;
+namespace AIArmada\Products\Persistence;
 
 use AIArmada\CommerceSupport\Support\ConnectionDriver;
 use Illuminate\Support\Facades\Schema;
 use RuntimeException;
 
 /**
- * Fresh-install equivalent of the legacy identity cutover: owner/global
- * partial unique indexes without the derived scope columns.
+ * Owner and global identity uniqueness for base catalog migrations.
  */
 final class ProductIdentityIndexes
 {
@@ -32,6 +31,18 @@ final class ProductIdentityIndexes
             self::wrap('owner_type') . ' IS NULL AND ' . self::wrap('owner_id') . ' IS NULL AND ' . self::wrap($identityColumn) . ' IS NOT NULL',
             $driver,
         );
+    }
+
+    public static function defaultAttributeSet(string $tableName): void
+    {
+        $driver = self::driver();
+        $default = self::wrap('is_default') . ' = TRUE';
+        $type = self::wrap('owner_type');
+        $id = self::wrap('owner_id');
+        $prefix = self::name($tableName, 'default');
+
+        self::partial($tableName, $prefix . '_owner_unique', ['owner_type', 'owner_id'], "{$default} AND {$type} IS NOT NULL AND {$id} IS NOT NULL", $driver);
+        self::partial($tableName, $prefix . '_global_unique', ['is_default'], "{$default} AND {$type} IS NULL AND {$id} IS NULL", $driver);
     }
 
     public static function categories(string $tableName): void

@@ -2,12 +2,13 @@
 
 declare(strict_types=1);
 
-namespace AIArmada\Products\Strategies;
+namespace AIArmada\Products\Actions;
 
+use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\Products\Contracts\VariantGeneratorInterface;
+use AIArmada\Products\EntryPoints\Jobs\GenerateVariantsJob;
 use AIArmada\Products\Events\VariantsGenerated;
 use AIArmada\Products\Exceptions\VariantGenerationLimitExceeded;
-use AIArmada\Products\Jobs\GenerateVariantsJob;
 use AIArmada\Products\Models\Option;
 use AIArmada\Products\Models\OptionValue;
 use AIArmada\Products\Models\Product;
@@ -17,8 +18,9 @@ use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
+use RuntimeException;
 
-final class MatrixVariantGenerator implements VariantGeneratorInterface
+final readonly class GenerateVariantMatrix implements VariantGeneratorInterface
 {
     /**
      * The built-in pattern. Generation appends a deterministic suffix
@@ -45,62 +47,75 @@ final class MatrixVariantGenerator implements VariantGeneratorInterface
     private const COLLISION_SUFFIX_RESERVE = 33;
 
     /**
-     * @return Collection<int, Variant>
+     * @return list<string>
      */
-    public function generate(Product $product): Collection
+    public function generate(string $productId): array
     {
-        $options = $product->options()->with('values.option')->get();
-
-        if ($options->isEmpty()) {
-            return collect();
-        }
-
-        $maximum = (int) config('products.features.variants.max_generated', 200);
-        $combinationCount = $this->countCombinations($options);
-
-        if ($combinationCount > $maximum) {
-            throw new VariantGenerationLimitExceeded($combinationCount, $maximum);
-        }
-
-        $combinations = $this->buildCombinations($options);
-
-        $threshold = (int) config('products.features.variants.queue_threshold', 50);
-
-        if (count($combinations) > $threshold) {
-            GenerateVariantsJob::dispatch(
-                productId: $product->getKey(),
-                ownerType: $product->owner_type,
-                ownerId: $product->owner_id,
-                ownerIsGlobal: $product->owner_type === null && $product->owner_id === null,
-            );
-
-            return collect();
-        }
-
-        return $this->generateCombinations($product, $combinations);
+        return $this->generateForProduct($productId, false)
+            ->map(static fn (Variant $variant): string => (string) $variant->getKey())
+            ->values()
+            ->all();
     }
 
-    /**
-     * The queued entry point deliberately bypasses the queue threshold.
-     *
-     * @return Collection<int, Variant>
-     */
+    /** @return Collection<int, Variant> */
     public function generateSynchronously(Product $product): Collection
     {
-        $options = $product->options()->with('values.option')->get();
+        return $this->generateForProduct((string) $product->getKey(), true);
+    }
 
-        if ($options->isEmpty()) {
-            return collect();
+    /** @return Collection<int, Variant> */
+    private function generateForProduct(string $productId, bool $synchronous): Collection
+    {
+        [$product, $variants] = DB::transaction(function () use ($productId, $synchronous): array {
+            $query = Product::query();
+
+            if (config('products.features.owner.enabled', false)) {
+                $owner = OwnerContext::resolve();
+                OwnerContext::assertResolvedOrExplicitGlobal($owner);
+                $query->forOwner($owner, false);
+            }
+
+            $locked = $query->whereKey($productId)->lockForUpdate()->firstOrFail();
+            $options = $locked->options()->with('values.option')->get();
+
+            if ($options->isEmpty()) {
+                return [$locked, collect()];
+            }
+
+            $maximum = (int) config('products.features.variants.max_generated', 200);
+            $combinationCount = $this->countCombinations($options, $maximum);
+
+            if ($combinationCount === 0) {
+                return [$locked, collect()];
+            }
+
+            if ($combinationCount > $maximum) {
+                throw new VariantGenerationLimitExceeded($combinationCount, $maximum);
+            }
+
+            $threshold = (int) config('products.features.variants.queue_threshold', 50);
+
+            if (! $synchronous && $combinationCount > $threshold) {
+                GenerateVariantsJob::dispatch(
+                    productId: $locked->getKey(),
+                    ownerType: $locked->owner_type,
+                    ownerId: $locked->owner_id,
+                    ownerIsGlobal: (bool) config('products.features.owner.enabled', false)
+                        && $locked->owner_type === null
+                        && $locked->owner_id === null,
+                )->afterCommit();
+
+                return [$locked, collect()];
+            }
+
+            return [$locked, $this->generateCombinations($locked, $this->buildCombinations($options))];
+        }, 3);
+
+        if ($variants->isNotEmpty()) {
+            event(new VariantsGenerated($product, $variants));
         }
 
-        $maximum = (int) config('products.features.variants.max_generated', 200);
-        $combinationCount = $this->countCombinations($options);
-
-        if ($combinationCount > $maximum) {
-            throw new VariantGenerationLimitExceeded($combinationCount, $maximum);
-        }
-
-        return $this->generateCombinations($product, $this->buildCombinations($options));
+        return $variants;
     }
 
     /**
@@ -117,12 +132,27 @@ final class MatrixVariantGenerator implements VariantGeneratorInterface
         // combination (including batches above 50 combinations) rolls back
         // every insert instead of committing earlier combinations.
         DB::transaction(function () use ($product, $prepared, $variants): void {
+            $owner = $product->owner;
+
+            $keyed = Variant::query()
+                ->forOwner($owner, false)
+                ->where('product_id', $product->getKey())
+                ->whereNotNull('combination_key')
+                ->with('optionValues:id')
+                ->get()
+                ->keyBy('combination_key');
+
+            $keyless = Variant::query()
+                ->forOwner($owner, false)
+                ->where('product_id', $product->getKey())
+                ->whereNull('combination_key')
+                ->with('optionValues:id')
+                ->get();
+
             foreach ($prepared as $combination) {
-                $variants->push($this->createOrReuseVariant($product, $combination));
+                $variants->push($this->createOrReuseVariant($product, $combination, $keyed, $keyless));
             }
         });
-
-        event(new VariantsGenerated($product, $variants));
 
         return $variants;
     }
@@ -227,16 +257,14 @@ final class MatrixVariantGenerator implements VariantGeneratorInterface
 
     /**
      * @param  array{values: array<int, OptionValue>, ids: list<string>, key: string, sku: string, default: bool}  $combination
+     * @param  Collection<string, Variant>  $keyed
+     * @param  Collection<int, Variant>  $keyless
      */
-    private function createOrReuseVariant(Product $product, array $combination): Variant
+    private function createOrReuseVariant(Product $product, array $combination, Collection $keyed, Collection $keyless): Variant
     {
         $owner = $product->owner;
 
-        $existing = Variant::query()
-            ->forOwner($owner, false)
-            ->where('product_id', $product->getKey())
-            ->where('combination_key', $combination['key'])
-            ->first();
+        $existing = $keyed->get($combination['key']);
 
         if ($existing instanceof Variant) {
             if ($this->hasMembership($existing, $combination['ids'])) {
@@ -246,18 +274,38 @@ final class MatrixVariantGenerator implements VariantGeneratorInterface
             // Membership changed outside the generator (direct pivot edits):
             // repair the stale key, then give the freed combination its own
             // variant again instead of collapsing the two together.
+            $keyed->forget($combination['key']);
             $this->repairCombinationKey($existing, $owner);
+
+            if ($existing->combination_key === null) {
+                $keyless->push($existing);
+            } else {
+                $keyed->put((string) $existing->combination_key, $existing);
+            }
         }
 
-        $adopted = $this->findByMembership($product, $owner, $combination['ids']);
+        $adopted = $this->findByMembership($keyless, $combination['ids']);
 
         if ($adopted instanceof Variant) {
-            $adopted->update(['combination_key' => $combination['key']]);
+            if (! $adopted->update(['combination_key' => $combination['key']])) {
+                throw new RuntimeException('Variant identity update was cancelled.');
+            }
+
+            $index = $keyless->search(static fn (Variant $candidate): bool => $candidate->is($adopted));
+
+            if ($index !== false) {
+                $keyless->forget($index);
+            }
+
+            $keyed->put($combination['key'], $adopted);
 
             return $adopted;
         }
 
-        return $this->insertVariant($product, $combination);
+        $created = $this->insertVariant($product, $combination);
+        $keyed->put($combination['key'], $created);
+
+        return $created;
     }
 
     /**
@@ -286,6 +334,10 @@ final class MatrixVariantGenerator implements VariantGeneratorInterface
                     'owner_type' => $product->owner_type,
                     'owner_id' => $product->owner_id,
                 ]);
+
+                if (! $variant->exists) {
+                    throw new RuntimeException('Variant creation was cancelled.');
+                }
 
                 $variant->optionValues()->sync($combination['ids']);
 
@@ -346,10 +398,17 @@ final class MatrixVariantGenerator implements VariantGeneratorInterface
      */
     private function hasMembership(Variant $variant, array $ids): bool
     {
-        $membership = $variant->optionValues()
-            ->pluck('id')
-            ->map(static fn ($id): string => (string) $id)
-            ->all();
+        if ($variant->relationLoaded('optionValues')) {
+            $membership = $variant->optionValues
+                ->pluck('id')
+                ->map(static fn ($id): string => (string) $id)
+                ->all();
+        } else {
+            $membership = $variant->optionValues()
+                ->pluck('id')
+                ->map(static fn ($id): string => (string) $id)
+                ->all();
+        }
 
         sort($membership);
 
@@ -363,10 +422,9 @@ final class MatrixVariantGenerator implements VariantGeneratorInterface
      */
     private function repairCombinationKey(Variant $variant, ?Model $owner): void
     {
-        $actualIds = $variant->optionValues()
-            ->pluck('id')
-            ->map(static fn ($id): string => (string) $id)
-            ->all();
+        $actualIds = $variant->relationLoaded('optionValues')
+            ? $variant->optionValues->pluck('id')->map(static fn ($id): string => (string) $id)->all()
+            : $variant->optionValues()->pluck('id')->map(static fn ($id): string => (string) $id)->all();
 
         sort($actualIds);
 
@@ -379,7 +437,9 @@ final class MatrixVariantGenerator implements VariantGeneratorInterface
             ->whereKeyNot($variant->getKey())
             ->exists();
 
-        $variant->update(['combination_key' => $alreadyKeyed ? null : $actualKey]);
+        if (! $variant->update(['combination_key' => $alreadyKeyed ? null : $actualKey])) {
+            throw new RuntimeException('Variant identity update was cancelled.');
+        }
     }
 
     /**
@@ -387,18 +447,11 @@ final class MatrixVariantGenerator implements VariantGeneratorInterface
      * pivot membership already matches the combination exactly.
      *
      * @param  list<string>  $ids
+     * @param  Collection<int, Variant>  $keyless
      */
-    private function findByMembership(Product $product, ?Model $owner, array $ids): ?Variant
+    private function findByMembership(Collection $keyless, array $ids): ?Variant
     {
-        /** @var Variant|null $variant */
-        $variant = Variant::query()
-            ->forOwner($owner, false)
-            ->where('product_id', $product->getKey())
-            ->whereNull('combination_key')
-            ->get()
-            ->first(fn (Variant $candidate): bool => $this->hasMembership($candidate, $ids));
-
-        return $variant;
+        return $keyless->first(fn (Variant $candidate): bool => $this->hasMembership($candidate, $ids));
     }
 
     /**
@@ -617,15 +670,19 @@ final class MatrixVariantGenerator implements VariantGeneratorInterface
      *
      * @param  Collection<int, Option>  $options
      */
-    private function countCombinations(Collection $options): int
+    private function countCombinations(Collection $options, int $maximum): int
     {
+        $valueCounts = $options->map(static fn (Option $option): int => $option->values->count());
+
+        if ($valueCounts->containsStrict(0)) {
+            return 0;
+        }
+
         $count = 1;
 
-        foreach ($options as $option) {
-            $valueCount = $option->values->count();
-
-            if ($valueCount === 0) {
-                return 0;
+        foreach ($valueCounts as $valueCount) {
+            if ($count > intdiv(PHP_INT_MAX, $valueCount)) {
+                throw new VariantGenerationLimitExceeded(null, $maximum);
             }
 
             $count *= $valueCount;
